@@ -20,8 +20,18 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.CompletionHandler;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import javax.servlet.ServletInputStream;
 import javax.servlet.ServletOutputStream;
@@ -64,6 +74,12 @@ import org.apache.tomcat.util.net.SocketWrapperBase;
  * parse an unrelated request into the same array. The pending copy then hands
  * that other request's bytes to this connection - which is exactly the request
  * mix-up reported as CVE-2021-25122.
+ * <p>
+ * The tests that follow those target CVE-2021-43980 (a processor is recycled
+ * while it is still being used). The connection handler has to take complete
+ * ownership of the processor while it is processing so that a concurrent
+ * {@link AbstractProtocol.ConnectionHandler#release(SocketWrapperBase)} - the
+ * endpoint closing the connection from another thread - cannot recycle it.
  */
 public class TestAbstractProtocol {
 
@@ -164,6 +180,479 @@ public class TestAbstractProtocol {
                 " connection was handed another connection's request bytes" +
                 " (CVE-2021-25122)",
                 PIPELINED_BY_THIS_CLIENT, readAllBufferedInput(wrapper));
+    }
+
+
+    /**
+     * Only one of several threads racing to release a connection may obtain
+     * (and so recycle) the processor associated with it. This is what stops
+     * two threads recycling the same processor.
+     */
+    @Test
+    public void testConcurrentReleaseRecyclesProcessorOnce() throws Exception {
+        int threadCount = 8;
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        try {
+            for (int round = 0; round < 50; round++) {
+                TesterProtocol protocol = new TesterProtocol(false);
+                AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                        new AbstractProtocol.ConnectionHandler<>(protocol);
+                TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+                TesterRecyclableProcessor processor = new TesterRecyclableProcessor(SocketState.LONG);
+                associate(protocol, handler, wrapper, processor);
+
+                CyclicBarrier barrier = new CyclicBarrier(threadCount);
+                List<Future<Void>> results = new ArrayList<>();
+                for (int i = 0; i < threadCount; i++) {
+                    results.add(executor.submit(() -> {
+                        barrier.await(10, TimeUnit.SECONDS);
+                        handler.release(wrapper);
+                        return null;
+                    }));
+                }
+                for (Future<Void> result : results) {
+                    result.get(10, TimeUnit.SECONDS);
+                }
+                Assert.assertEquals("The processor must be recycled by exactly one thread",
+                        1, processor.getRecycleCount());
+                Assert.assertFalse(isAssociated(handler, wrapper));
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+
+    /**
+     * While the handler is processing an event the processor belongs to the
+     * handler: it is not associated with the connection. Afterwards it is
+     * either associated with the connection again (the connection continues to
+     * need it) or it has been released exactly once.
+     */
+    @Test
+    public void testProcessorOwnershipDuringAndAfterProcessing() throws Exception {
+        // LONG: processor stays associated with the connection
+        TesterRecyclableProcessor longProcessor = new TesterRecyclableProcessor(SocketState.LONG);
+        TesterSocketWrapper wrapper = doProcess(longProcessor);
+        Assert.assertFalse("The connection must not be associated with the processor while it is processing",
+                longProcessor.wasAssociatedWhileProcessing());
+        Assert.assertTrue(isAssociated(longProcessor.getHandler(), wrapper));
+        Assert.assertEquals(0, longProcessor.getRecycleCount());
+        // The next event for the connection is processed by the same processor
+        Assert.assertEquals(SocketState.LONG,
+                longProcessor.getHandler().process(wrapper, SocketEvent.OPEN_READ));
+        Assert.assertEquals(2, longProcessor.getProcessCount());
+        Assert.assertFalse(longProcessor.wasAssociatedWhileProcessing());
+
+        // OPEN: processor released and no longer associated with the connection
+        TesterRecyclableProcessor openProcessor = new TesterRecyclableProcessor(SocketState.OPEN);
+        wrapper = doProcess(openProcessor);
+        Assert.assertFalse(openProcessor.wasAssociatedWhileProcessing());
+        Assert.assertFalse(isAssociated(openProcessor.getHandler(), wrapper));
+        Assert.assertEquals(1, openProcessor.getRecycleCount());
+
+        // CLOSED: processor released and no longer associated with the connection
+        TesterRecyclableProcessor closedProcessor = new TesterRecyclableProcessor(SocketState.CLOSED);
+        wrapper = doProcess(closedProcessor);
+        Assert.assertFalse(closedProcessor.wasAssociatedWhileProcessing());
+        Assert.assertFalse(isAssociated(closedProcessor.getHandler(), wrapper));
+        Assert.assertEquals(1, closedProcessor.getRecycleCount());
+    }
+
+
+    private static TesterSocketWrapper doProcess(TesterRecyclableProcessor processor)
+            throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        associate(protocol, handler, wrapper, processor);
+        return wrapper;
+    }
+
+
+    /**
+     * Processes an OPEN_READ event for the connection with the given processor
+     * (which must be the processor the handler will use).
+     */
+    private static void associate(TesterProtocol protocol,
+            AbstractProtocol.ConnectionHandler<NioChannel> handler, TesterSocketWrapper wrapper,
+            TesterRecyclableProcessor processor) {
+        processor.setHandler(handler);
+        Deque<Processor> processors = new ArrayDeque<>();
+        processors.add(processor);
+        protocol.setProcessorFactory(processors::remove);
+        Assert.assertEquals(processor.getResult(), handler.process(wrapper, SocketEvent.OPEN_READ));
+    }
+
+
+    private static boolean isAssociated(AbstractProtocol.ConnectionHandler<NioChannel> handler,
+            SocketWrapperBase<NioChannel> wrapper) {
+        return handler.getOpenSockets().contains(wrapper.getSocket());
+    }
+
+
+    /**
+     * The endpoint releasing a connection (e.g. because it was closed by the
+     * client) from another thread while the connection is being processed must
+     * not recycle the processor that is in use. If it did, the processor could
+     * be handed to a second connection while the first is still using it, with
+     * responses (or part responses) going to the wrong client (CVE-2021-43980).
+     */
+    @Test
+    public void testConcurrentReleaseDoesNotRecycleProcessorInUse() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        TesterSocketWrapper otherWrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+
+        TesterRecyclableProcessor inUse = new TesterRecyclableProcessor(SocketState.LONG);
+        TesterRecyclableProcessor spare = new TesterRecyclableProcessor(SocketState.LONG);
+        Deque<Processor> processors = new ArrayDeque<>();
+        processors.add(inUse);
+        processors.add(spare);
+        protocol.setProcessorFactory(processors::remove);
+
+        // While 'inUse' is processing, another thread (e.g. the poller handling
+        // a closed connection) releases the connection.
+        inUse.setWhileProcessing(() -> {
+            runOnOtherThread(() -> handler.release(wrapper));
+            inUse.recycleCountAfterConcurrentRelease = inUse.getRecycleCount();
+        });
+
+        Assert.assertEquals(SocketState.LONG, handler.process(wrapper, SocketEvent.OPEN_READ));
+
+        Assert.assertEquals("The processor was recycled while it was still in use",
+                0, inUse.recycleCountAfterConcurrentRelease);
+        Assert.assertEquals(0, inUse.getRecycleCount());
+        Assert.assertTrue(isAssociated(handler, wrapper));
+
+        // A second connection must not be given the processor that is in use
+        Assert.assertEquals(SocketState.LONG, handler.process(otherWrapper, SocketEvent.OPEN_READ));
+        Assert.assertEquals(1, inUse.getProcessCount());
+        Assert.assertSame(wrapper, inUse.getLastWrapper());
+        Assert.assertEquals(1, spare.getProcessCount());
+        Assert.assertSame(otherWrapper, spare.getLastWrapper());
+    }
+
+
+    /**
+     * The connection is closed (from another thread) while it is being
+     * processed and the processing then completes normally (keep-alive). The
+     * processor must be released exactly once. If it were released twice it
+     * would be placed in the pool of recycled processors twice and two
+     * connections would then share the same processor at the same time
+     * (CVE-2021-43980).
+     */
+    @Test
+    public void testCloseWhileProcessingDoesNotReleaseProcessorTwice() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+        protocol.getTesterEndpoint().setHandler(handler);
+
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        TesterSocketWrapper wrapperA = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        TesterSocketWrapper wrapperB = new TesterSocketWrapper(protocol.getTesterEndpoint());
+
+        TesterRecyclableProcessor inUse = new TesterRecyclableProcessor(SocketState.OPEN);
+        inUse.setResultForSubsequentCalls(SocketState.LONG);
+        TesterRecyclableProcessor spare = new TesterRecyclableProcessor(SocketState.LONG);
+        Deque<Processor> processors = new ArrayDeque<>();
+        processors.add(inUse);
+        processors.add(spare);
+        protocol.setProcessorFactory(processors::remove);
+
+        inUse.setWhileProcessing(() -> {
+            inUse.setWhileProcessing(null);
+            runOnOtherThread(wrapper::close);
+            inUse.recycleCountAfterConcurrentRelease = inUse.getRecycleCount();
+        });
+
+        Assert.assertEquals(SocketState.OPEN, handler.process(wrapper, SocketEvent.OPEN_READ));
+
+        Assert.assertEquals("The processor was recycled while it was still in use",
+                0, inUse.recycleCountAfterConcurrentRelease);
+        Assert.assertEquals("The processor must be released exactly once",
+                1, inUse.getRecycleCount());
+        Assert.assertFalse(isAssociated(handler, wrapper));
+
+        // Two new connections that are in use at the same time must be served
+        // by different processors.
+        Assert.assertEquals(SocketState.LONG, handler.process(wrapperA, SocketEvent.OPEN_READ));
+        Assert.assertEquals(SocketState.LONG, handler.process(wrapperB, SocketEvent.OPEN_READ));
+        Assert.assertSame(wrapperA, inUse.getLastWrapper());
+        Assert.assertEquals("Two connections were given the same processor", 2, inUse.getProcessCount());
+        Assert.assertSame(wrapperB, spare.getLastWrapper());
+        Assert.assertEquals(1, spare.getProcessCount());
+    }
+
+
+    /**
+     * The connection is closed (from another thread) while it is being
+     * processed and the processing then completes with the processor still
+     * required (e.g. async). As the endpoint could not release the processor
+     * that was in use, the handler must release it once processing completes
+     * and must not leave it associated with the socket of the closed
+     * connection.
+     */
+    @Test
+    public void testCloseWhileProcessingReleasesProcessorOnceProcessingCompletes() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+        protocol.getTesterEndpoint().setHandler(handler);
+
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        TesterSocketWrapper otherWrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+
+        TesterRecyclableProcessor inUse = new TesterRecyclableProcessor(SocketState.LONG);
+        Deque<Processor> processors = new ArrayDeque<>();
+        processors.add(inUse);
+        protocol.setProcessorFactory(processors::remove);
+
+        inUse.setWhileProcessing(() -> {
+            inUse.setWhileProcessing(null);
+            runOnOtherThread(wrapper::close);
+            inUse.recycleCountAfterConcurrentRelease = inUse.getRecycleCount();
+        });
+
+        Assert.assertEquals(SocketState.LONG, handler.process(wrapper, SocketEvent.OPEN_READ));
+
+        Assert.assertEquals("The processor was recycled while it was still in use",
+                0, inUse.recycleCountAfterConcurrentRelease);
+        Assert.assertEquals(1, inUse.getRecycleCount());
+        Assert.assertFalse("The processor was left associated with a closed connection",
+                isAssociated(handler, wrapper));
+
+        // The released processor is available (once) to serve another connection
+        Assert.assertEquals(SocketState.LONG, handler.process(otherWrapper, SocketEvent.OPEN_READ));
+        Assert.assertSame(otherWrapper, inUse.getLastWrapper());
+        Assert.assertEquals(2, inUse.getProcessCount());
+    }
+
+
+    private static void runOnOtherThread(Runnable runnable) {
+        Thread other = new Thread(runnable);
+        other.start();
+        try {
+            other.join(10000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+
+    /**
+     * Releasing a connection recycles the processor associated with it exactly
+     * once however many times the endpoint calls release.
+     */
+    @Test
+    public void testReleaseWrapperRecyclesProcessorOnce() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+
+        TesterRecyclableProcessor processor = new TesterRecyclableProcessor(SocketState.LONG);
+        associate(protocol, handler, wrapper, processor);
+        Assert.assertTrue(isAssociated(handler, wrapper));
+
+        handler.release(wrapper);
+        handler.release(wrapper);
+
+        Assert.assertEquals(1, processor.getRecycleCount());
+        Assert.assertFalse(isAssociated(handler, wrapper));
+    }
+
+
+    /**
+     * A timeout event that turns out not to be required is a NO-OP. It must
+     * leave the processor associated with the connection so that the next
+     * event for the connection is processed by the same processor.
+     */
+    @Test
+    public void testNoOpTimeoutKeepsProcessorAssociatedWithWrapper() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+
+        // Neither async nor an upgrade so a timeout is not required
+        TesterRecyclableProcessor processor = new TesterRecyclableProcessor(SocketState.LONG);
+        associate(protocol, handler, wrapper, processor);
+
+        Assert.assertEquals(SocketState.OPEN, handler.process(wrapper, SocketEvent.TIMEOUT));
+
+        Assert.assertEquals(1, processor.getProcessCount());
+        Assert.assertEquals(0, processor.getRecycleCount());
+        Assert.assertTrue(isAssociated(handler, wrapper));
+
+        // The next event is processed by the same processor
+        Assert.assertEquals(SocketState.LONG, handler.process(wrapper, SocketEvent.OPEN_READ));
+        Assert.assertEquals(2, processor.getProcessCount());
+    }
+
+
+    /**
+     * Direct HTTP/2 connection ({@code upgradeToken == null}) when no h2c
+     * upgrade protocol is available: the connection is closed and the HTTP/1.1
+     * processor, which the handler owns, must be released (recycled) rather
+     * than being dropped.
+     */
+    @Test
+    public void testDirectHttp2WithoutH2cReleasesProcessor() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        protocol.setH2cAvailable(false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        TesterSocketWrapper otherWrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+
+        TesterRecyclableProcessor processor = new TesterRecyclableProcessor(SocketState.UPGRADING);
+        processor.setResultForSubsequentCalls(SocketState.CLOSED);
+        Deque<Processor> processors = new ArrayDeque<>();
+        processors.add(processor);
+        protocol.setProcessorFactory(processors::remove);
+
+        Assert.assertEquals(SocketState.CLOSED, handler.process(wrapper, SocketEvent.OPEN_READ));
+
+        Assert.assertEquals("The HTTP/1.1 processor was not released", 1, processor.getRecycleCount());
+        Assert.assertFalse(isAssociated(handler, wrapper));
+
+        // The released processor is available to serve another connection (no
+        // new processor is created: the factory is empty)
+        Assert.assertEquals(SocketState.CLOSED, handler.process(otherWrapper, SocketEvent.OPEN_READ));
+        Assert.assertSame(otherWrapper, processor.getLastWrapper());
+        Assert.assertEquals(2, processor.getRecycleCount());
+    }
+
+
+    /**
+     * An HTTP/1.1 processor that reports what it sees of its connection while
+     * it is processing and counts how often it is recycled.
+     */
+    private static class TesterRecyclableProcessor implements Processor {
+
+        private final SocketState result;
+        private volatile SocketState resultForSubsequentCalls;
+        private volatile Runnable whileProcessing = null;
+        private volatile AbstractProtocol.ConnectionHandler<NioChannel> handler = null;
+        private final AtomicInteger processCount = new AtomicInteger();
+        private final AtomicInteger recycleCount = new AtomicInteger();
+        private volatile SocketWrapperBase<?> lastWrapper = null;
+        private volatile boolean associatedWhileProcessing = false;
+        volatile int recycleCountAfterConcurrentRelease = -1;
+
+        TesterRecyclableProcessor(SocketState result) {
+            this.result = result;
+            this.resultForSubsequentCalls = result;
+        }
+
+        SocketState getResult() {
+            return result;
+        }
+
+        void setResultForSubsequentCalls(SocketState resultForSubsequentCalls) {
+            this.resultForSubsequentCalls = resultForSubsequentCalls;
+        }
+
+        void setWhileProcessing(Runnable whileProcessing) {
+            this.whileProcessing = whileProcessing;
+        }
+
+        void setHandler(AbstractProtocol.ConnectionHandler<NioChannel> handler) {
+            this.handler = handler;
+        }
+
+        AbstractProtocol.ConnectionHandler<NioChannel> getHandler() {
+            return handler;
+        }
+
+        int getProcessCount() {
+            return processCount.get();
+        }
+
+        int getRecycleCount() {
+            return recycleCount.get();
+        }
+
+        SocketWrapperBase<?> getLastWrapper() {
+            return lastWrapper;
+        }
+
+        boolean wasAssociatedWhileProcessing() {
+            return associatedWhileProcessing;
+        }
+
+        @Override
+        public SocketState process(SocketWrapperBase<?> socketWrapper, SocketEvent status) {
+            int count = processCount.incrementAndGet();
+            lastWrapper = socketWrapper;
+            AbstractProtocol.ConnectionHandler<NioChannel> currentHandler = handler;
+            associatedWhileProcessing = currentHandler != null &&
+                    currentHandler.getOpenSockets().contains(socketWrapper.getSocket());
+            Runnable currentWhileProcessing = whileProcessing;
+            if (currentWhileProcessing != null) {
+                currentWhileProcessing.run();
+            }
+            return count == 1 ? result : resultForSubsequentCalls;
+        }
+
+        @Override
+        public UpgradeToken getUpgradeToken() {
+            // Direct HTTP/2 connection
+            return null;
+        }
+
+        @Override
+        public ByteBuffer getLeftoverInput() {
+            return ByteBuffer.allocate(0);
+        }
+
+        @Override
+        public void recycle() {
+            recycleCount.incrementAndGet();
+        }
+
+        @Override
+        public boolean isUpgrade() {
+            // Must be false so that release() returns this processor to the
+            // pool of recycled processors, as it does for Http11Processor.
+            return false;
+        }
+
+        @Override
+        public boolean isAsync() {
+            return false;
+        }
+
+        @Override
+        public void timeoutAsync(long now) {
+            // NO-OP
+        }
+
+        @Override
+        public Request getRequest() {
+            return null;
+        }
+
+        @Override
+        public void setSslSupport(SSLSupport sslSupport) {
+            // NO-OP
+        }
+
+        @Override
+        public void pause() {
+            // NO-OP
+        }
+
+        @Override
+        public boolean checkAsyncTimeoutGeneration() {
+            return false;
+        }
     }
 
 
@@ -399,6 +888,8 @@ public class TestAbstractProtocol {
         private SocketWrapperBase<NioChannel> otherWrapper;
         private Processor http11Processor;
         private boolean concurrentConnectionServed = false;
+        private Supplier<Processor> processorFactory = null;
+        private boolean h2cAvailable = true;
 
         TesterProtocol(boolean useUpgradeToken) {
             this(useUpgradeToken, new NioEndpoint());
@@ -425,6 +916,24 @@ public class TestAbstractProtocol {
         }
 
         /**
+         * Supplies the processors returned by {@link #createProcessor()} once
+         * any processor set with {@link #setHttp11Processor(Processor)} has
+         * been used. If not set, creating a further processor is a test
+         * failure.
+         */
+        void setProcessorFactory(Supplier<Processor> processorFactory) {
+            this.processorFactory = processorFactory;
+        }
+
+        /**
+         * Controls whether the h2c upgrade protocol is available for a direct
+         * HTTP/2 connection ({@code upgradeToken == null}).
+         */
+        void setH2cAvailable(boolean h2cAvailable) {
+            this.h2cAvailable = h2cAvailable;
+        }
+
+        /**
          * Serves an unrelated connection through the connection handler. The
          * handler will take the just released HTTP/1.1 processor from the shared
          * pool of recycled processors and parse a request into its input buffer.
@@ -439,7 +948,7 @@ public class TestAbstractProtocol {
 
         @Override
         protected UpgradeProtocol getUpgradeProtocol(String name) {
-            if (useUpgradeToken || !"h2c".equals(name)) {
+            if (useUpgradeToken || !h2cAvailable || !"h2c".equals(name)) {
                 return null;
             }
             return new TesterUpgradeProtocol();
@@ -460,6 +969,9 @@ public class TestAbstractProtocol {
         @Override
         protected Processor createProcessor() {
             if (http11Processor == null) {
+                if (processorFactory != null) {
+                    return processorFactory.get();
+                }
                 throw new IllegalStateException("A new processor should not be required");
             }
             Processor result = http11Processor;
