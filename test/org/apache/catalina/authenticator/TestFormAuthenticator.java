@@ -30,7 +30,9 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
+import org.apache.catalina.Session;
 import org.apache.catalina.Valve;
+import org.apache.catalina.session.StandardSession;
 import org.apache.catalina.startup.SimpleHttpClient;
 import org.apache.catalina.startup.TesterMapRealm;
 import org.apache.catalina.startup.TesterServlet;
@@ -255,6 +257,28 @@ public class TestFormAuthenticator extends TomcatBaseTest {
         doTest("GET", "GET", NO_100_CONTINUE,
                 CLIENT_USE_COOKIES, SERVER_USE_COOKIES, SERVER_CHANGE_SESSID,
                 CLIENT_USE_HTTP_10);
+    }
+
+
+    @Test
+    public void testSavedRequestURLNotProtocolRelative() {
+        doTestSavedRequestURL("/test/path", null, "/test/path");
+        doTestSavedRequestURL("/test/path", "foo=bar", "/test/path?foo=bar");
+        doTestSavedRequestURL("//evil.example.com/path", null, "/evil.example.com/path");
+        doTestSavedRequestURL("///evil.example.com/path", "foo=bar", "/evil.example.com/path?foo=bar");
+        doTestSavedRequestURL("/\\evil.example.com/path", null, "/evil.example.com/path");
+        doTestSavedRequestURL("\\/evil.example.com/path", null, "/evil.example.com/path");
+        doTestSavedRequestURL("//\\\\evil.example.com/path", null, "/evil.example.com/path");
+    }
+
+
+    private void doTestSavedRequestURL(String requestURI, String queryString, String expected) {
+        SavedRequest saved = new SavedRequest();
+        saved.setRequestURI(requestURI);
+        saved.setQueryString(queryString);
+        Session session = new StandardSession(null);
+        session.setNote(Constants.FORM_REQUEST_NOTE, saved);
+        Assert.assertEquals(expected, new FormAuthenticator().savedRequestURL(session));
     }
 
 
