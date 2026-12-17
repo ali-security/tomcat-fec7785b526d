@@ -16,8 +16,12 @@
  */
 package org.apache.catalina.servlets;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -233,6 +237,62 @@ public class TestCGIServlet extends TomcatBaseTest {
         int rc = getUrl("http://localhost:" + getPort() + "/cgi-bin/sub", responseBody, null);
 
         Assert.assertEquals(toString(responseBody), 404, rc);
+    }
+
+
+    /*
+     * A POST body sent without a Content-Length (chunked) must still be passed
+     * to the script and the script's stdin must always be closed. Previously
+     * stdin was neither written nor closed when CONTENT_LENGTH was empty so a
+     * script reading its input blocked forever, tying up the process and the
+     * request processing thread.
+     */
+    @Test
+    public void testChunkedPostBodyPassedToStdin() throws Exception {
+        File script = new File(cgiDir, "stdin.sh");
+        String stdinScript =
+                "#!/bin/sh" + "\n" +
+                "echo \"Content-Type: text/plain\"" + "\n" +
+                "echo \"\"" + "\n" +
+                "cat" + "\n" +
+                "echo \"\"" + "\n" +
+                "echo \"STDIN-CLOSED\"" + "\n";
+        Files.write(script.toPath(), stdinScript.getBytes(StandardCharsets.ISO_8859_1));
+
+        startCgiServlet();
+
+        String request =
+                "POST /cgi-bin/stdin.sh HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Content-Type: text/plain\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Connection: close\r\n" +
+                "\r\n" +
+                "b\r\n" +
+                "CHUNKEDBODY\r\n" +
+                "0\r\n" +
+                "\r\n";
+
+        String response;
+        try (Socket socket = new Socket("localhost", getPort())) {
+            socket.setSoTimeout(10000);
+            OutputStream os = socket.getOutputStream();
+            os.write(request.getBytes(StandardCharsets.ISO_8859_1));
+            os.flush();
+
+            InputStream is = socket.getInputStream();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            int read;
+            while ((read = is.read(buf)) != -1) {
+                baos.write(buf, 0, read);
+            }
+            response = new String(baos.toByteArray(), StandardCharsets.ISO_8859_1);
+        }
+
+        Assert.assertTrue(response, response.startsWith("HTTP/1.1 200"));
+        Assert.assertTrue(response, response.contains("CHUNKEDBODY"));
+        Assert.assertTrue(response, response.contains("STDIN-CLOSED"));
     }
 
 
